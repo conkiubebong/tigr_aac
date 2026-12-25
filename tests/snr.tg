@@ -1,0 +1,40 @@
+# snr REF.f32 TEST.f32 CHANNELS DELAY  (DELAY = leading samples per channel to drop from TEST)
+import sys
+import fs
+import math
+from aac import pcm_from_f32le
+
+
+def main() -> None:
+    ref_bytes: list[int] = fs.read_bytes(sys.argv[1])
+    test_bytes: list[int] = fs.read_bytes(sys.argv[2])
+    ref: list[float] = pcm_from_f32le(ref_bytes)
+    test: list[float] = pcm_from_f32le(test_bytes)
+    channels: int = int(sys.argv[3])
+    skip: int = int(sys.argv[4]) * channels
+    n: int = min(len(ref), len(test) - skip)
+    signal: float = 0.0
+    error: float = 0.0
+    peak: float = 0.0
+    segmented: float = 0.0
+    segments: int = 0
+    s: float = 0.0
+    e: float = 0.0
+    for i in range(n):
+        d: float = ref[i] - test[i + skip]
+        s += ref[i] * ref[i]
+        e += d * d
+        peak = max(peak, abs(d))
+        if (i + 1) % 2048 == 0 or i + 1 == n:
+            signal += s
+            error += e
+            if s > 0.001:
+                segmented += max(-10.0, min(80.0, 10.0 * math.log((s + 1e-12) / (e + 1e-12)) / math.log(10.0)))
+                segments += 1
+            s = 0.0
+            e = 0.0
+    total: float = 10.0 * math.log((signal + 1e-20) / (error + 1e-20)) / math.log(10.0)
+    print("samples", n // channels, "snr_dB", total, "segsnr_dB", segmented / float(max(1, segments)), "maxdiff", peak)
+
+
+main()

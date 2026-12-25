@@ -1,0 +1,37 @@
+# aac_cli encode IN.f32 OUT.aac RATE CHANNELS BITRATE
+# aac_cli decode IN.aac OUT.f32
+import sys
+import fs
+import time
+from aac import AacEncoder, AacDecoder, pcm_from_f32le, pcm_to_f32le
+
+
+def main() -> None:
+    mode: str = sys.argv[1]
+    data: list[int] = fs.read_bytes(sys.argv[2])
+    if mode == "encode":
+        rate: int = int(sys.argv[4])
+        channels: int = int(sys.argv[5])
+        pcm: list[float] = pcm_from_f32le(data)
+        encoder: AacEncoder = AacEncoder(rate, channels, int(sys.argv[6]))
+        t0: float = time.perf_counter()
+        out: list[int] = encoder.encode(pcm)
+        tail: list[int] = encoder.flush()
+        t1: float = time.perf_counter()
+        for i in range(len(tail)):
+            out.append(tail[i])
+        fs.write_bytes(sys.argv[3], out)
+        seconds: float = float(len(pcm) // channels) / float(rate)
+        print("encode bytes", len(out), "kbps", float(len(out)) * 8.0 / seconds / 1000.0, "xrt", seconds / (t1 - t0))
+    else:
+        decoder: AacDecoder = AacDecoder()
+        t0: float = time.perf_counter()
+        pcm: list[float] = decoder.decode_adts(data)
+        t1: float = time.perf_counter()
+        bytes: list[int] = pcm_to_f32le(pcm)
+        fs.write_bytes(sys.argv[3], bytes)
+        seconds: float = float(len(pcm) // decoder.channels) / float(decoder.sample_rate)
+        print("decode", decoder.sample_rate, decoder.channels, "samples", len(pcm) // decoder.channels, "xrt", seconds / (t1 - t0))
+
+
+main()

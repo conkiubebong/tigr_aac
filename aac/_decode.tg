@@ -1,0 +1,655 @@
+# SPDX-License-Identifier: MIT
+# AAC-LC decoder (ISO/IEC 14496-3 subpart 4).
+import math
+from ._bits import BitReader, HuffTree
+from ._common import rate_index, index_rate, book_dim, book_base, book_offset, book_unsigned
+from ._mdct import Dct4, sine_half, kbd_half
+from ._tables import swb_long_48, swb_short_48, huff_len_0, huff_code_0, huff_len_1, huff_code_1
+from ._tables import huff_len_2, huff_code_2, huff_len_3, huff_code_3, huff_len_4, huff_code_4
+from ._tables import huff_len_5, huff_code_5, huff_len_6, huff_code_6, huff_len_7, huff_code_7
+from ._tables import huff_len_8, huff_code_8, huff_len_9, huff_code_9, huff_len_10, huff_code_10
+from ._tables import huff_len_11, huff_code_11
+
+
+def _tree(lengths: list[int], codes: list[int]) -> HuffTree:
+    tree: HuffTree = HuffTree()
+    tree.build(lengths, codes)
+    return tree
+
+
+class _Channel:
+    seq: int
+    shape: int
+    prev_shape: int
+    max_sfb: int
+    num_windows: int
+    groups: int
+    group_len: list[int]
+    cb: list[int]
+    sf: list[int]
+    quant: list[int]
+    spec: list[float]
+    overlap: list[float]
+    pcm: list[float]
+    tns: bool
+    tns_count: list[int]
+    tns_length: list[int]
+    tns_order: list[int]
+    tns_down: list[int]
+    tns_coef: list[float]
+
+    def __init__(self) -> None:
+        self.seq = 0
+        self.shape = 0
+        self.prev_shape = 0
+        self.max_sfb = 0
+        self.num_windows = 1
+        self.groups = 1
+        self.group_len = []
+        self.group_len.resize(8)
+        self.cb = []
+        self.cb.resize(512)
+        self.sf = []
+        self.sf.resize(512)
+        self.quant = []
+        self.quant.resize(1024)
+        self.spec = []
+        self.spec.resize(1024)
+        self.overlap = []
+        self.overlap.resize(1024)
+        self.pcm = []
+        self.pcm.resize(1024)
+        self.tns = False
+        self.tns_count = []
+        self.tns_count.resize(8)
+        self.tns_length = []
+        self.tns_length.resize(32)
+        self.tns_order = []
+        self.tns_order.resize(32)
+        self.tns_down = []
+        self.tns_down.resize(32)
+        self.tns_coef = []
+        self.tns_coef.resize(1024)
+
+    def copy_info(self, other: _Channel) -> None:
+        self.seq = other.seq
+        self.shape = other.shape
+        self.max_sfb = other.max_sfb
+        self.num_windows = other.num_windows
+        self.groups = other.groups
+        for i in range(8):
+            self.group_len[i] = other.group_len[i]
+
+
+class AacDecoder:
+    sample_rate: int
+    channels: int
+    reader: BitReader
+    trees: list[HuffTree]
+    swb_long: list[int]
+    swb_short: list[int]
+    state: list[_Channel]
+    long_dct: Dct4
+    short_dct: Dct4
+    sine_long: list[float]
+    sine_short: list[float]
+    kbd_long: list[float]
+    kbd_short: list[float]
+    pow43: list[float]
+    ms_used: list[int]
+    work: list[float]
+    block: list[float]
+    lpc: list[float]
+    lpc_tmp: list[float]
+    noise_state: int
+
+    def __init__(self) -> None:
+        self.sample_rate = 0
+        self.channels = 0
+        self.reader = BitReader()
+        self.trees = []
+        self.trees.append(_tree(huff_len_0(), huff_code_0()))
+        self.trees.append(_tree(huff_len_1(), huff_code_1()))
+        self.trees.append(_tree(huff_len_2(), huff_code_2()))
+        self.trees.append(_tree(huff_len_3(), huff_code_3()))
+        self.trees.append(_tree(huff_len_4(), huff_code_4()))
+        self.trees.append(_tree(huff_len_5(), huff_code_5()))
+        self.trees.append(_tree(huff_len_6(), huff_code_6()))
+        self.trees.append(_tree(huff_len_7(), huff_code_7()))
+        self.trees.append(_tree(huff_len_8(), huff_code_8()))
+        self.trees.append(_tree(huff_len_9(), huff_code_9()))
+        self.trees.append(_tree(huff_len_10(), huff_code_10()))
+        self.trees.append(_tree(huff_len_11(), huff_code_11()))
+        self.swb_long = swb_long_48()
+        self.swb_short = swb_short_48()
+        self.state = []
+        self.state.append(_Channel())
+        self.state.append(_Channel())
+        self.long_dct = Dct4(1024)
+        self.short_dct = Dct4(128)
+        self.sine_long = sine_half(1024)
+        self.sine_short = sine_half(128)
+        self.kbd_long = kbd_half(1024, 4.0)
+        self.kbd_short = kbd_half(128, 6.0)
+        self.pow43 = []
+        for i in range(8192):
+            self.pow43.append(math.pow(float(i), 4.0 / 3.0))
+        self.ms_used = []
+        self.ms_used.resize(512)
+        self.work = []
+        self.work.resize(2048)
+        self.block = []
+        self.block.resize(1024)
+        self.lpc = []
+        self.lpc.resize(32)
+        self.lpc_tmp = []
+        self.lpc_tmp.resize(32)
+        self.noise_state = 0x1F2E3D4C
+
+    # Configure from an AudioSpecificConfig (needed for raw frames only).
+    def configure(self, asc: list[int]) -> None:
+        r: BitReader = BitReader()
+        r.load(asc, 0, len(asc))
+        kind: int = r.read(5)
+        index: int = r.read(4)
+        rate: int = 0
+        if index == 15:
+            rate = r.read(24)
+            rate_index(rate)
+        else:
+            rate = index_rate(index)
+        config: int = r.read(4)
+        if kind != 2:
+            raise ValueError("only AAC-LC (audio object type 2) is supported")
+        if config < 1 or config > 2:
+            raise ValueError("only mono and stereo AAC are supported")
+        if r.read(1) != 0:
+            raise ValueError("960-sample AAC frames are not supported")
+        self.sample_rate = rate
+        self.channels = config
+
+    # Decode every frame of an ADTS stream to interleaved float samples.
+    def decode_adts(self, data: list[int]) -> list[float]:
+        out: list[float] = []
+        at: int = 0
+        total: int = len(data)
+        while at + 7 <= total:
+            if data[at] != 0xFF or (data[at + 1] & 0xF6) != 0xF0:
+                raise ValueError("bad ADTS sync word")
+            protection_absent: int = data[at + 1] & 1
+            profile: int = data[at + 2] >> 6
+            index: int = (data[at + 2] >> 2) & 15
+            length: int = ((data[at + 3] & 3) << 11) | (data[at + 4] << 3) | (data[at + 5] >> 5)
+            blocks: int = (data[at + 6] & 3) + 1
+            header: int = 7 if protection_absent == 1 else 9
+            if profile != 1:
+                raise ValueError("only AAC-LC ADTS streams are supported")
+            if protection_absent == 0 and blocks > 1:
+                raise ValueError("CRC-protected multi-block ADTS frames are not supported")
+            if length < header or at + length > total:
+                raise ValueError("truncated ADTS frame")
+            self.sample_rate = index_rate(index)
+            self.reader.load(data, at + header, at + length)
+            for b in range(blocks):
+                self._raw_block(out)
+            at += length
+        return out
+
+    # Decode one raw_data_block: 1024 samples per channel, interleaved.
+    def decode_frame(self, frame: list[int]) -> list[float]:
+        if self.sample_rate == 0:
+            raise ValueError("call configure() before decoding raw AAC frames")
+        out: list[float] = []
+        self.reader.load(frame, 0, len(frame))
+        self._raw_block(out)
+        return out
+
+    def _raw_block(self, out: list[float]) -> None:
+        r: BitReader = self.reader
+        count: int = 0
+        while True:
+            kind: int = r.read(3)
+            if kind == 7:
+                break
+            if kind == 0:
+                if count > 1:
+                    raise ValueError("more than two AAC channels")
+                r.skip(4)
+                self._single(self.state[count])
+                count += 1
+            elif kind == 1:
+                if count != 0:
+                    raise ValueError("more than two AAC channels")
+                r.skip(4)
+                self._pair(self.state[0], self.state[1])
+                count = 2
+            elif kind == 4:
+                r.skip(4)
+                align: int = r.read(1)
+                n: int = r.read(8)
+                if n == 255:
+                    n += r.read(8)
+                if align == 1:
+                    r.align()
+                r.skip(n * 8)
+            elif kind == 6:
+                size: int = r.read(4)
+                if size == 15:
+                    size += r.read(8) - 1
+                r.skip(size * 8)
+            else:
+                raise ValueError("unsupported AAC syntax element (CCE, LFE or PCE)")
+        r.align()
+        if count == 0:
+            raise ValueError("AAC frame has no audio channel")
+        self.channels = count
+        for c in range(count):
+            self._synthesize(self.state[c])
+        for i in range(1024):
+            for c in range(count):
+                out.append(self.state[c].pcm[i])
+
+    def _ics_info(self, ch: _Channel) -> None:
+        r: BitReader = self.reader
+        r.skip(1)
+        ch.seq = r.read(2)
+        ch.shape = r.read(1)
+        for i in range(8):
+            ch.group_len[i] = 0
+        ch.groups = 1
+        ch.group_len[0] = 1
+        if ch.seq == 2:
+            ch.max_sfb = r.read(4)
+            ch.num_windows = 8
+            grouping: int = r.read(7)
+            for i in range(7):
+                if ((grouping >> (6 - i)) & 1) == 1:
+                    ch.group_len[ch.groups - 1] += 1
+                else:
+                    ch.group_len[ch.groups] = 1
+                    ch.groups += 1
+            if ch.max_sfb > 14:
+                raise ValueError("invalid max_sfb")
+        else:
+            ch.num_windows = 1
+            ch.max_sfb = r.read(6)
+            if ch.max_sfb > 49:
+                raise ValueError("invalid max_sfb")
+            if r.read(1) != 0:
+                raise ValueError("AAC prediction is not part of AAC-LC")
+
+    def _single(self, ch: _Channel) -> None:
+        self._stream(ch, False)
+        self._dequantize(ch)
+        self._apply_tns(ch)
+
+    def _pair(self, left: _Channel, right: _Channel) -> None:
+        r: BitReader = self.reader
+        common: int = r.read(1)
+        mask: int = 0
+        for i in range(512):
+            self.ms_used[i] = 0
+        if common == 1:
+            self._ics_info(left)
+            right.copy_info(left)
+            mask = r.read(2)
+            if mask == 3:
+                raise ValueError("reserved ms_mask_present")
+            for g in range(left.groups):
+                for b in range(left.max_sfb):
+                    if mask == 1:
+                        self.ms_used[g * 64 + b] = r.read(1)
+                    elif mask == 2:
+                        self.ms_used[g * 64 + b] = 1
+        self._stream(left, common == 1)
+        self._stream(right, common == 1)
+        self._dequantize(left)
+        self._dequantize(right)
+        if common == 1:
+            self._joint(left, right, mask)
+        self._apply_tns(left)
+        self._apply_tns(right)
+
+    # individual_channel_stream()
+    def _stream(self, ch: _Channel, common: bool) -> None:
+        r: BitReader = self.reader
+        gain: int = r.read(8)
+        if not common:
+            self._ics_info(ch)
+        short: bool = ch.seq == 2
+        bits: int = 3 if short else 5
+        escape: int = (1 << bits) - 1
+        for g in range(ch.groups):
+            b: int = 0
+            while b < ch.max_sfb:
+                book: int = r.read(4)
+                if book == 12:
+                    raise ValueError("reserved AAC codebook")
+                length: int = 0
+                step: int = r.read(bits)
+                while step == escape:
+                    length += escape
+                    step = r.read(bits)
+                length += step
+                if length == 0 or b + length > ch.max_sfb:
+                    raise ValueError("invalid AAC section length")
+                for i in range(length):
+                    ch.cb[g * 64 + b + i] = book
+                b += length
+        self._scalefactors(ch, gain)
+        pulses: int = 0
+        pulse_sfb: int = 0
+        offsets: list[int] = []
+        amps: list[int] = []
+        if r.read(1) == 1:
+            if short:
+                raise ValueError("pulse data in a short window")
+            pulses = r.read(2) + 1
+            pulse_sfb = r.read(6)
+            if pulse_sfb >= 49:
+                raise ValueError("invalid pulse start band")
+            for i in range(pulses):
+                offsets.append(r.read(5))
+                amps.append(r.read(4))
+        ch.tns = r.read(1) == 1
+        if ch.tns:
+            self._tns_data(ch)
+        if r.read(1) == 1:
+            raise ValueError("AAC gain control (SSR) is not supported")
+        self._spectral(ch)
+        if pulses > 0:
+            k: int = self.swb_long[pulse_sfb]
+            for i in range(pulses):
+                k += offsets[i]
+                if k >= 1024:
+                    raise ValueError("pulse position out of range")
+                if ch.quant[k] > 0:
+                    ch.quant[k] += amps[i]
+                else:
+                    ch.quant[k] -= amps[i]
+
+    def _scalefactors(self, ch: _Channel, gain: int) -> None:
+        r: BitReader = self.reader
+        sf: int = gain
+        position: int = 0
+        noise: int = gain - 90
+        noise_pcm: bool = True
+        for g in range(ch.groups):
+            for b in range(ch.max_sfb):
+                book: int = ch.cb[g * 64 + b]
+                value: int = 0
+                if book == 0:
+                    value = 0
+                elif book == 14 or book == 15:
+                    position += self.trees[0].decode(r) - 60
+                    value = position
+                elif book == 13:
+                    if noise_pcm:
+                        noise_pcm = False
+                        noise += r.read(9) - 256
+                    else:
+                        noise += self.trees[0].decode(r) - 60
+                    value = noise
+                else:
+                    sf += self.trees[0].decode(r) - 60
+                    if sf < 0 or sf > 255:
+                        raise ValueError("AAC scalefactor out of range")
+                    value = sf
+                ch.sf[g * 64 + b] = value
+
+    def _tns_data(self, ch: _Channel) -> None:
+        r: BitReader = self.reader
+        short: bool = ch.seq == 2
+        for w in range(ch.num_windows):
+            count: int = r.read(1 if short else 2)
+            ch.tns_count[w] = count
+            if count == 0:
+                continue
+            resolution: int = r.read(1) + 3
+            for f in range(count):
+                slot: int = w * 4 + f
+                ch.tns_length[slot] = r.read(4 if short else 6)
+                order: int = r.read(3 if short else 5)
+                if order > (7 if short else 12):
+                    raise ValueError("TNS order too high for AAC-LC")
+                ch.tns_order[slot] = order
+                if order == 0:
+                    continue
+                ch.tns_down[slot] = r.read(1)
+                width: int = resolution - r.read(1)
+                for i in range(order):
+                    c: int = r.read(width)
+                    if c >= (1 << (width - 1)):
+                        c -= 1 << width
+                    half: float = float(1 << (resolution - 1))
+                    divisor: float = half - 0.5 if c >= 0 else half + 0.5
+                    ch.tns_coef[slot * 32 + i] = math.sin(float(c) * math.pi / (2.0 * divisor))
+
+    def _spectral(self, ch: _Channel) -> None:
+        r: BitReader = self.reader
+        for i in range(1024):
+            ch.quant[i] = 0
+        short: bool = ch.seq == 2
+        window: int = 0
+        for g in range(ch.groups):
+            for b in range(ch.max_sfb):
+                book: int = ch.cb[g * 64 + b]
+                if book == 0 or book >= 13:
+                    continue
+                first: int = self.swb_short[b] if short else self.swb_long[b]
+                last: int = self.swb_short[b + 1] if short else self.swb_long[b + 1]
+                dim: int = book_dim(book)
+                base: int = book_base(book)
+                offset: int = book_offset(book)
+                unsigned: bool = book_unsigned(book)
+                for w in range(ch.group_len[g]):
+                    k: int = (window + w) * 128 + first
+                    stop: int = (window + w) * 128 + last
+                    while k < stop:
+                        index: int = self.trees[book].decode(r)
+                        d: int = dim - 1
+                        while d >= 0:
+                            ch.quant[k + d] = index % base - offset
+                            index = index // base
+                            d -= 1
+                        if unsigned:
+                            for j in range(dim):
+                                if ch.quant[k + j] != 0 and r.bit() == 1:
+                                    ch.quant[k + j] = -ch.quant[k + j]
+                        if book == 11:
+                            for j in range(2):
+                                if abs(ch.quant[k + j]) == 16:
+                                    n: int = 4
+                                    while r.bit() == 1:
+                                        n += 1
+                                        if n > 12:
+                                            raise ValueError("invalid AAC escape")
+                                    magnitude: int = (1 << n) + r.read(n)
+                                    ch.quant[k + j] = magnitude if ch.quant[k + j] > 0 else -magnitude
+                        k += dim
+            window += ch.group_len[g]
+
+    def _random(self) -> float:
+        self.noise_state = (self.noise_state * 1664525 + 1013904223) & 0xFFFFFFFF
+        return float(self.noise_state - 0x80000000)
+
+    def _dequantize(self, ch: _Channel) -> None:
+        for i in range(1024):
+            ch.spec[i] = 0.0
+        short: bool = ch.seq == 2
+        window: int = 0
+        for g in range(ch.groups):
+            for b in range(ch.max_sfb):
+                book: int = ch.cb[g * 64 + b]
+                if book == 0 or book >= 14:
+                    continue
+                first: int = self.swb_short[b] if short else self.swb_long[b]
+                last: int = self.swb_short[b + 1] if short else self.swb_long[b + 1]
+                for w in range(ch.group_len[g]):
+                    base: int = (window + w) * 128
+                    if book == 13:
+                        energy: float = 0.0
+                        for k in range(base + first, base + last):
+                            x: float = self._random()
+                            ch.spec[k] = x
+                            energy += x * x
+                        scale: float = math.pow(2.0, 0.25 * float(ch.sf[g * 64 + b])) / math.sqrt(energy)
+                        for k in range(base + first, base + last):
+                            ch.spec[k] = ch.spec[k] * scale
+                    else:
+                        gain: float = math.pow(2.0, 0.25 * float(ch.sf[g * 64 + b] - 100))
+                        for k in range(base + first, base + last):
+                            q: int = ch.quant[k]
+                            if q >= 0:
+                                if q > 8191:
+                                    raise ValueError("AAC coefficient out of range")
+                                ch.spec[k] = self.pow43[q] * gain
+                            else:
+                                if q < -8191:
+                                    raise ValueError("AAC coefficient out of range")
+                                ch.spec[k] = -self.pow43[-q] * gain
+            window += ch.group_len[g]
+
+    # M/S and intensity stereo (and correlated noise substitution).
+    def _joint(self, left: _Channel, right: _Channel, mask: int) -> None:
+        short: bool = left.seq == 2
+        window: int = 0
+        for g in range(left.groups):
+            for b in range(left.max_sfb):
+                slot: int = g * 64 + b
+                bl: int = left.cb[slot]
+                br: int = right.cb[slot]
+                used: int = self.ms_used[slot]
+                first: int = self.swb_short[b] if short else self.swb_long[b]
+                last: int = self.swb_short[b + 1] if short else self.swb_long[b + 1]
+                for w in range(left.group_len[g]):
+                    base: int = (window + w) * 128
+                    if br == 14 or br == 15:
+                        sign: float = 1.0 if br == 15 else -1.0
+                        if mask == 1 and used == 1:
+                            sign = -sign
+                        scale: float = sign * math.pow(0.5, 0.25 * float(right.sf[slot]))
+                        for k in range(base + first, base + last):
+                            right.spec[k] = left.spec[k] * scale
+                    elif bl == 13 and br == 13:
+                        if used == 1:
+                            ratio: float = math.pow(2.0, 0.25 * float(right.sf[slot] - left.sf[slot]))
+                            for k in range(base + first, base + last):
+                                right.spec[k] = left.spec[k] * ratio
+                    elif used == 1 and bl != 13 and br != 13:
+                        for k in range(base + first, base + last):
+                            m: float = left.spec[k]
+                            s: float = right.spec[k]
+                            left.spec[k] = m + s
+                            right.spec[k] = m - s
+            window += left.group_len[g]
+
+    def _apply_tns(self, ch: _Channel) -> None:
+        if not ch.tns:
+            return
+        short: bool = ch.seq == 2
+        bands: int = 14 if short else 49
+        limit: int = 14 if short else (40 if self.sample_rate == 48000 else 42)
+        limit = min(limit, ch.max_sfb)
+        for w in range(ch.num_windows):
+            bottom: int = bands
+            for f in range(ch.tns_count[w]):
+                slot: int = w * 4 + f
+                top: int = bottom
+                bottom = max(top - ch.tns_length[slot], 0)
+                order: int = ch.tns_order[slot]
+                if order == 0:
+                    continue
+                first: int = min(bottom, limit)
+                last: int = min(top, limit)
+                start: int = self.swb_short[first] if short else self.swb_long[first]
+                stop: int = self.swb_short[last] if short else self.swb_long[last]
+                size: int = stop - start
+                if size <= 0:
+                    continue
+                for m in range(1, order + 1):
+                    c: float = ch.tns_coef[slot * 32 + m - 1]
+                    for i in range(1, m):
+                        self.lpc_tmp[i] = self.lpc[i] + c * self.lpc[m - i]
+                    for i in range(1, m):
+                        self.lpc[i] = self.lpc_tmp[i]
+                    self.lpc[m] = c
+                pos: int = w * 128 + start
+                step: int = 1
+                if ch.tns_down[slot] == 1:
+                    pos = w * 128 + stop - 1
+                    step = -1
+                for n in range(size):
+                    y: float = ch.spec[pos + n * step]
+                    for i in range(1, min(n, order) + 1):
+                        y -= self.lpc[i] * ch.spec[pos + (n - i) * step]
+                    ch.spec[pos + n * step] = y
+
+    # IMDCT, windowing and overlap-add into ch.pcm.
+    def _synthesize(self, ch: _Channel) -> None:
+        for i in range(2048):
+            self.work[i] = 0.0
+        if ch.seq == 2:
+            self._synth_short(ch)
+        else:
+            self._synth_long(ch)
+        for i in range(1024):
+            ch.pcm[i] = (ch.overlap[i] + self.work[i]) / 32768.0
+            ch.overlap[i] = self.work[1024 + i]
+        ch.prev_shape = ch.shape
+
+    def _synth_long(self, ch: _Channel) -> None:
+        for i in range(1024):
+            self.block[i] = ch.spec[i]
+        self.long_dct.run(self.block, 0)
+        scale: float = 1.0 / 1024.0
+        for i in range(512):
+            self.work[i] = self.block[512 + i] * scale
+            self.work[512 + i] = -self.block[1023 - i] * scale
+            self.work[1024 + i] = -self.block[511 - i] * scale
+            self.work[1536 + i] = -self.block[i] * scale
+        if ch.seq == 3:
+            for i in range(448):
+                self.work[i] = 0.0
+            for i in range(128):
+                rise: float = self.kbd_short[i] if ch.prev_shape == 1 else self.sine_short[i]
+                self.work[448 + i] = self.work[448 + i] * rise
+        elif ch.prev_shape == 1:
+            for i in range(1024):
+                self.work[i] = self.work[i] * self.kbd_long[i]
+        else:
+            for i in range(1024):
+                self.work[i] = self.work[i] * self.sine_long[i]
+        if ch.seq == 1:
+            for i in range(128):
+                fall: float = self.kbd_short[127 - i] if ch.shape == 1 else self.sine_short[127 - i]
+                self.work[1472 + i] = self.work[1472 + i] * fall
+            for i in range(1600, 2048):
+                self.work[i] = 0.0
+        elif ch.shape == 1:
+            for i in range(1024):
+                self.work[1024 + i] = self.work[1024 + i] * self.kbd_long[1023 - i]
+        else:
+            for i in range(1024):
+                self.work[1024 + i] = self.work[1024 + i] * self.sine_long[1023 - i]
+
+    def _synth_short(self, ch: _Channel) -> None:
+        scale: float = 1.0 / 128.0
+        for w in range(8):
+            for i in range(128):
+                self.block[i] = ch.spec[w * 128 + i]
+            self.short_dct.run(self.block, 0)
+            left: int = ch.shape
+            if w == 0:
+                left = ch.prev_shape
+            at: int = 448 + w * 128
+            for i in range(64):
+                a: float = self.block[64 + i] * scale
+                b: float = -self.block[127 - i] * scale
+                c: float = -self.block[63 - i] * scale
+                d: float = -self.block[i] * scale
+                j: int = 64 + i
+                self.work[at + i] += a * (self.kbd_short[i] if left == 1 else self.sine_short[i])
+                self.work[at + j] += b * (self.kbd_short[j] if left == 1 else self.sine_short[j])
+                self.work[at + 128 + i] += c * (self.kbd_short[127 - i] if ch.shape == 1 else self.sine_short[127 - i])
+                self.work[at + 128 + j] += d * (self.kbd_short[127 - j] if ch.shape == 1 else self.sine_short[127 - j])

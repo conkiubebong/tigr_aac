@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# Constants shared by the encoder and decoder. Window sequences: 0 long, 1 long start,
+# 2 eight short, 3 long stop.
+
+
+def rate_index(rate: int) -> int:
+    if rate == 48000:
+        return 3
+    if rate == 44100:
+        return 4
+    raise ValueError("unsupported AAC sample rate (44100 and 48000 only)")
+
+
+def index_rate(index: int) -> int:
+    if index == 3:
+        return 48000
+    if index == 4:
+        return 44100
+    raise ValueError("unsupported AAC sample rate index (44100 and 48000 only)")
+
+
+# Spectral codebook geometry: tuple size, symbol base, value offset, unsigned flag.
+def book_dim(book: int) -> int:
+    if book < 5:
+        return 4
+    return 2
+
+
+def book_base(book: int) -> int:
+    if book < 5:
+        return 3
+    if book < 7:
+        return 9
+    if book < 9:
+        return 8
+    if book < 11:
+        return 13
+    return 17
+
+
+def book_offset(book: int) -> int:
+    if book < 3:
+        return 1
+    if book == 5 or book == 6:
+        return 4
+    return 0
+
+
+def book_unsigned(book: int) -> bool:
+    return book == 3 or book == 4 or book >= 7
+
+
+def book_lav(book: int) -> int:
+    if book < 3:
+        return 1
+    if book < 5:
+        return 2
+    if book < 7:
+        return 4
+    if book < 9:
+        return 7
+    if book < 11:
+        return 12
+    return 8191

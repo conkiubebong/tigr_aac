@@ -1,0 +1,139 @@
+# Round trips through both APIs and writes stress streams for the ffmpeg check.
+import fs
+import math
+from aac import AacEncoder, AacDecoder
+
+
+def noise_step(state: int) -> int:
+    return (state * 1664525 + 1013904223) & 0xFFFFFFFF
+
+
+# kind: 0 tones, 1 full-scale noise, 2 full-scale square, 3 silence with clicks
+def signal(kind: int, frames: int, rate: int, channels: int) -> list[float]:
+    out: list[float] = []
+    state: int = 12345
+    for i in range(frames):
+        for c in range(channels):
+            state = noise_step(state)
+            noise: float = float(state >> 8) / 8388608.0 - 1.0
+            t: float = float(i) / float(rate)
+            x: float = 0.0
+            if kind == 0:
+                x = 0.4 * math.sin(2.0 * math.pi * float(440 + 220 * c) * t) + 0.1 * math.sin(2.0 * math.pi * 3000.0 * t)
+            elif kind == 1:
+                x = noise
+            elif kind == 2:
+                x = 1.0 if (i // (37 + c)) % 2 == 0 else -1.0
+            elif (i % 5000) < 40:
+                x = noise
+            out.append(x)
+    return out
+
+
+def check(ok: bool, name: str) -> None:
+    if not ok:
+        raise ValueError("FAILED " + name)
+
+
+def run(kind: int, rate: int, channels: int, bitrate: int, floor_db: float) -> None:
+    frames: int = 20000
+    pcm: list[float] = signal(kind, frames, rate, channels)
+    encoder: AacEncoder = AacEncoder(rate, channels, bitrate)
+    stream: list[int] = []
+    # irregular chunk sizes
+    at: int = 0
+    while at < len(pcm):
+        take: int = min(len(pcm) - at, 777 * channels)
+        chunk: list[float] = []
+        for i in range(take):
+            chunk.append(pcm[at + i])
+        part: list[int] = encoder.encode(chunk)
+        for i in range(len(part)):
+            stream.append(part[i])
+        at += take
+    tail: list[int] = encoder.flush()
+    for i in range(len(tail)):
+        stream.append(tail[i])
+    name: str = str(kind) + "_" + str(rate) + "_" + str(channels) + "_" + str(bitrate)
+    fs.write_bytes("work/stress_" + name + ".aac", stream)
+    decoder: AacDecoder = AacDecoder()
+    back: list[float] = decoder.decode_adts(stream)
+    check(decoder.channels == channels and decoder.sample_rate == rate, name + " format")
+    check(len(back) >= (frames + 1024) * channels, name + " length")
+    signal_energy: float = 0.0
+    error: float = 0.0
+    for i in range(len(pcm)):
+        d: float = pcm[i] - back[i + 1024 * channels]
+        signal_energy += pcm[i] * pcm[i]
+        error += d * d
+    snr: float = 10.0 * math.log(signal_energy / (error + 1e-20)) / math.log(10.0)
+    print(name, "bytes", len(stream), "snr_dB", snr)
+    check(snr >= floor_db, name + " snr")
+
+    # raw frames plus AudioSpecificConfig
+    raw: AacEncoder = AacEncoder(rate, channels, bitrate)
+    player: AacDecoder = AacDecoder()
+    asc: list[int] = raw.audio_specific_config()
+    player.configure(asc)
+    block: int = 1024 * channels
+    decoded: list[float] = []
+    offset: int = 0
+    padded: list[float] = []
+    for i in range(len(pcm)):
+        padded.append(pcm[i])
+    while len(padded) % block != 0:
+        padded.append(0.0)
+    while offset < len(padded):
+        chunk: list[float] = []
+        for i in range(block):
+            chunk.append(padded[offset + i])
+        frame: list[int] = raw.encode_frame(chunk)
+        if len(frame) > 0:
+            check(len(frame) <= 768 * channels, name + " frame size")
+            samples: list[float] = player.decode_frame(frame)
+            for i in range(len(samples)):
+                decoded.append(samples[i])
+        offset += block
+    for k in range(3):
+        frame: list[int] = raw.flush_frame()
+        check((len(frame) > 0) == (k < 2), name + " flush count")
+        if len(frame) > 0:
+            samples: list[float] = player.decode_frame(frame)
+            for i in range(len(samples)):
+                decoded.append(samples[i])
+    check(len(decoded) == len(back), name + " raw length")
+
+
+def rejects(data: list[int]) -> bool:
+    decoder: AacDecoder = AacDecoder()
+    try:
+        out: list[float] = decoder.decode_adts(data)
+        return len(out) == 0
+    except ValueError:
+        return True
+
+
+def main() -> None:
+    run(0, 48000, 2, 128000, 30.0)
+    run(0, 44100, 1, 128000, 30.0)
+    run(1, 48000, 2, 160000, 3.0)
+    run(2, 44100, 2, 128000, 3.0)
+    run(3, 48000, 1, 128000, 8.0)
+    junk: list[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    check(rejects(junk), "junk")
+    short: list[int] = [255, 241, 76, 128, 32, 31, 252, 33]
+    check(rejects(short), "truncated")
+    # random payloads behind a valid header must decode or raise, never trap
+    state: int = 7
+    for n in range(2000):
+        data: list[int] = [255, 241, 76, 128, 26, 31, 252]
+        for i in range(201):
+            state = noise_step(state)
+            data.append((state >> 16) & 255)
+        if n % 2 == 0:
+            data[7] = 33
+        rejects(data)
+    print("OK")
+
+
+main()

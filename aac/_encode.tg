@@ -1,0 +1,759 @@
+# SPDX-License-Identifier: MIT
+# AAC-LC encoder: sine windows, block switching, window grouping, M/S stereo,
+# noise-shaped quantization under a bit reservoir. No TNS, PNS or intensity stereo.
+import math
+from ._bits import BitWriter
+from ._common import rate_index, book_dim, book_base, book_offset, book_unsigned, book_lav
+from ._mdct import Dct4, sine_half
+from ._tables import swb_long_48, swb_short_48, huff_len_0, huff_code_0, huff_len_1, huff_code_1
+from ._tables import huff_len_2, huff_code_2, huff_len_3, huff_code_3, huff_len_4, huff_code_4
+from ._tables import huff_len_5, huff_code_5, huff_len_6, huff_code_6, huff_len_7, huff_code_7
+from ._tables import huff_len_8, huff_code_8, huff_len_9, huff_code_9, huff_len_10, huff_code_10
+from ._tables import huff_len_11, huff_code_11
+
+
+class _Plan:
+    x: list[float]
+    x34: list[float]
+    quant: list[int]
+    noise: list[float]
+    base: list[int]
+    floor: list[int]
+    peak: list[float]
+    sf: list[int]
+    coded: list[bool]
+    book: list[int]
+
+    def __init__(self) -> None:
+        self.x = []
+        self.x.resize(1024)
+        self.x34 = []
+        self.x34.resize(1024)
+        self.quant = []
+        self.quant.resize(1024)
+        self.noise = []
+        self.noise.resize(128)
+        self.base = []
+        self.base.resize(128)
+        self.floor = []
+        self.floor.resize(128)
+        self.peak = []
+        self.peak.resize(128)
+        self.sf = []
+        self.sf.resize(128)
+        self.coded = []
+        self.coded.resize(128)
+        self.book = []
+        self.book.resize(128)
+
+
+class AacEncoder:
+    sample_rate: int
+    channels: int
+    bitrate: int
+    swb_long: list[int]
+    swb_short: list[int]
+    lengths: list[int]
+    codes: list[int]
+    starts: list[int]
+    long_dct: Dct4
+    short_dct: Dct4
+    sine_long: list[float]
+    sine_short: list[float]
+    gains: list[float]
+    plans: list[_Plan]
+    pending: list[float]
+    blocks: list[float]
+    attack: list[bool]
+    energy_history: list[float]
+    last_sample: list[float]
+    filled: int
+    prev_seq: int
+    reservoir: int
+    seq: int
+    groups: int
+    group_len: list[int]
+    max_sfb: int
+    bands: int
+    start: list[int]
+    ms: list[bool]
+    spectrum: list[float]
+    work: list[float]
+    cost: list[int]
+    total: list[int]
+    link: list[int]
+    closed: bool
+    tail: int
+
+    def __init__(self, sample_rate: int, channels: int, bitrate: int) -> None:
+        rate_index(sample_rate)
+        if channels < 1 or channels > 2:
+            raise ValueError("only mono and stereo are supported")
+        if bitrate < 16000 * channels or bitrate > 288000 * channels:
+            raise ValueError("AAC bitrate out of range")
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.bitrate = bitrate
+        self.swb_long = swb_long_48()
+        self.swb_short = swb_short_48()
+        self.lengths = []
+        self.codes = []
+        self.starts = []
+        self.long_dct = Dct4(1024)
+        self.short_dct = Dct4(128)
+        self.sine_long = sine_half(1024)
+        self.sine_short = sine_half(128)
+        self.gains = []
+        for i in range(256):
+            self.gains.append(math.pow(2.0, -0.1875 * float(i - 100)))
+        self.plans = []
+        self.plans.append(_Plan())
+        self.plans.append(_Plan())
+        self.pending = []
+        # previous, current and lookahead block for each channel
+        self.blocks = []
+        self.blocks.resize(3072 * channels)
+        self.attack = []
+        self.attack.resize(24)
+        self.energy_history = []
+        self.energy_history.resize(channels)
+        self.last_sample = []
+        self.last_sample.resize(channels)
+        self.filled = 0
+        self.prev_seq = 0
+        self.reservoir = 0
+        self.seq = 0
+        self.groups = 1
+        self.group_len = []
+        self.group_len.resize(8)
+        self.max_sfb = 0
+        self.bands = 0
+        self.start = []
+        self.start.resize(129)
+        self.ms = []
+        self.ms.resize(128)
+        self.spectrum = []
+        self.spectrum.resize(2048)
+        self.work = []
+        self.work.resize(1024)
+        self.cost = []
+        self.cost.resize(1536)
+        self.total = []
+        self.total.resize(1536)
+        self.link = []
+        self.link.resize(1536)
+        self.closed = False
+        self.tail = 2
+        self._add_book(huff_len_0(), huff_code_0())
+        self._add_book(huff_len_1(), huff_code_1())
+        self._add_book(huff_len_2(), huff_code_2())
+        self._add_book(huff_len_3(), huff_code_3())
+        self._add_book(huff_len_4(), huff_code_4())
+        self._add_book(huff_len_5(), huff_code_5())
+        self._add_book(huff_len_6(), huff_code_6())
+        self._add_book(huff_len_7(), huff_code_7())
+        self._add_book(huff_len_8(), huff_code_8())
+        self._add_book(huff_len_9(), huff_code_9())
+        self._add_book(huff_len_10(), huff_code_10())
+        self._add_book(huff_len_11(), huff_code_11())
+
+    def _add_book(self, lengths: list[int], codes: list[int]) -> None:
+        self.starts.append(len(self.lengths))
+        for i in range(len(lengths)):
+            self.lengths.append(lengths[i])
+            self.codes.append(codes[i])
+
+    # AudioSpecificConfig describing the raw frames.
+    def audio_specific_config(self) -> list[int]:
+        index: int = rate_index(self.sample_rate)
+        value: int = (2 << 11) | (index << 7) | (self.channels << 3)
+        out: list[int] = [value >> 8, value & 255]
+        return out
+
+    # Interleaved float samples in, ADTS bytes out.
+    def encode(self, pcm: list[float]) -> list[int]:
+        if self.closed:
+            raise ValueError("AAC encoder already flushed")
+        out: list[int] = []
+        self._feed(pcm, out, True)
+        return out
+
+    # Emit the remaining frames. The decoded stream starts with 1024 samples of delay.
+    def flush(self) -> list[int]:
+        out: list[int] = []
+        self._drain(out, True)
+        return out
+
+    # One raw_data_block for a full 1024-sample frame, or empty while the encoder is filling.
+    def encode_frame(self, pcm: list[float]) -> list[int]:
+        if len(pcm) != 1024 * self.channels:
+            raise ValueError("encode_frame needs exactly 1024 samples per channel")
+        if len(self.pending) != 0:
+            raise ValueError("encode_frame cannot follow a partial encode() chunk")
+        out: list[int] = []
+        self._feed(pcm, out, False)
+        return out
+
+    # The last two raw frames, one per call; empty when nothing is left.
+    def flush_frame(self) -> list[int]:
+        out: list[int] = []
+        silence: list[float] = []
+        silence.resize(1024 * self.channels)
+        if self.closed or self.filled == 0:
+            return out
+        if len(self.pending) != 0:
+            raise ValueError("flush_frame cannot follow a partial encode() chunk")
+        self._feed(silence, out, False)
+        self.tail -= 1
+        if self.tail == 0:
+            self.closed = True
+        return out
+
+    def _drain(self, out: list[int], adts: bool) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if len(self.pending) == 0 and self.filled == 0:
+            return
+        silence: list[float] = []
+        if len(self.pending) > 0:
+            silence.resize(1024 * self.channels - len(self.pending))
+            self._feed(silence, out, adts)
+        silence.resize(0)
+        silence.resize(2048 * self.channels)
+        self._feed(silence, out, adts)
+
+    def _feed(self, pcm: list[float], out: list[int], adts: bool) -> None:
+        channels: int = self.channels
+        if len(pcm) % channels != 0:
+            raise ValueError("sample count is not a multiple of the channel count")
+        for i in range(len(pcm)):
+            self.pending.append(pcm[i])
+        size: int = 1024 * channels
+        used: int = 0
+        while len(self.pending) - used >= size:
+            self._push_block(used)
+            used += size
+            # the first block only fills the lookahead
+            if self.filled >= 2:
+                self._frame(out, adts)
+        if used > 0:
+            rest: int = len(self.pending) - used
+            for i in range(rest):
+                self.pending[i] = self.pending[used + i]
+            self.pending.resize(rest)
+
+    # Shift the block window and flag transients in the new lookahead block.
+    def _push_block(self, at: int) -> None:
+        channels: int = self.channels
+        for i in range(16):
+            self.attack[i] = self.attack[i + 8]
+        for i in range(16, 24):
+            self.attack[i] = False
+        for c in range(channels):
+            base: int = c * 3072
+            for i in range(2048):
+                self.blocks[base + i] = self.blocks[base + 1024 + i]
+            for i in range(1024):
+                x: float = self.pending[at + i * channels + c]
+                if not (x >= -8.0 and x <= 8.0):
+                    x = 0.0
+                self.blocks[base + 2048 + i] = x * 32768.0
+            previous: float = self.energy_history[c]
+            last: float = self.last_sample[c]
+            for s in range(8):
+                e: float = 0.0
+                for i in range(128):
+                    v: float = self.blocks[base + 2048 + s * 128 + i]
+                    d: float = v - last
+                    last = v
+                    e += d * d
+                if e > previous * 10.0 and e > 2000000.0:
+                    self.attack[16 + s] = True
+                previous = max(e, previous * 0.5)
+            self.energy_history[c] = previous
+            self.last_sample[c] = last
+        self.filled += 1
+
+    def _short_frame(self, first: int) -> bool:
+        for i in range(8):
+            if self.attack[first + i]:
+                return True
+        return False
+
+    def _frame(self, out: list[int], adts: bool) -> None:
+        # flags 4..11 lie under the short windows of this frame, 12..19 under the next
+        wants: bool = self._short_frame(4)
+        next_short: bool = self._short_frame(12)
+        seq: int = 0
+        if wants or (self.prev_seq == 2 and next_short):
+            seq = 2
+        elif next_short:
+            seq = 1
+        elif self.prev_seq == 2:
+            seq = 3
+        self.seq = seq
+        self.prev_seq = seq
+        for c in range(self.channels):
+            self._transform(c)
+        self._layout()
+        self._collect()
+        mean: int = self.bitrate * 1024 // self.sample_rate
+        limit: int = 6144 * self.channels - 64
+        share: int = self.reservoir // 2 if seq != 0 else self.reservoir // 8
+        target: int = min(mean - 60 + share, limit)
+        low: int = -90
+        high: int = 160
+        while low < high:
+            middle: int = (low + high) // 2
+            if self._trial(middle) <= target:
+                high = middle
+            else:
+                low = middle + 1
+        self._trial(low)
+        frame: list[int] = self._write()
+        capacity: int = min(6144 * self.channels - mean, 8000)
+        self.reservoir = max(0, min(capacity, self.reservoir + mean - len(frame) * 8 - (56 if adts else 0)))
+        if adts:
+            size: int = len(frame) + 7
+            index: int = rate_index(self.sample_rate)
+            out.append(0xFF)
+            out.append(0xF1)
+            out.append(0x40 | (index << 2) | (self.channels >> 2))
+            out.append(((self.channels & 3) << 6) | (size >> 11))
+            out.append((size >> 3) & 255)
+            out.append(((size & 7) << 5) | 0x1F)
+            out.append(0xFC)
+        for i in range(len(frame)):
+            out.append(frame[i])
+
+    # Windowed MDCT of the previous and current block into self.spectrum.
+    def _transform(self, c: int) -> None:
+        base: int = c * 3072
+        out: int = c * 1024
+        if self.seq == 2:
+            for w in range(8):
+                at: int = base + 448 + w * 128
+                for i in range(64):
+                    j: int = 64 + i
+                    third: float = self.blocks[at + 191 - i] * self.sine_short[64 + i]
+                    fourth: float = self.blocks[at + 192 + i] * self.sine_short[63 - i]
+                    self.work[i] = -third - fourth
+                    first: float = self.blocks[at + i] * self.sine_short[i]
+                    second: float = self.blocks[at + 127 - i] * self.sine_short[127 - i]
+                    self.work[j] = first - second
+                self.short_dct.run(self.work, 0)
+                for i in range(128):
+                    self.spectrum[out + w * 128 + i] = 2.0 * self.work[i]
+            return
+        for i in range(512):
+            self.work[i] = -self._windowed(base, 1535 - i) - self._windowed(base, 1536 + i)
+            self.work[512 + i] = self._windowed(base, i) - self._windowed(base, 1023 - i)
+        self.long_dct.run(self.work, 0)
+        for i in range(1024):
+            self.spectrum[out + i] = 2.0 * self.work[i]
+
+    def _windowed(self, base: int, n: int) -> float:
+        w: float = 1.0
+        if n < 1024:
+            if self.seq == 3:
+                if n < 448:
+                    w = 0.0
+                elif n < 576:
+                    w = self.sine_short[n - 448]
+            else:
+                w = self.sine_long[n]
+        elif self.seq == 1:
+            if n >= 1600:
+                w = 0.0
+            elif n >= 1472:
+                w = self.sine_short[1599 - n]
+        else:
+            w = self.sine_long[2047 - n]
+        return self.blocks[base + n] * w
+
+    # Choose window groups and the number of coded bands.
+    def _layout(self) -> None:
+        cutoff: int = 20000
+        per_channel: int = self.bitrate // self.channels
+        if per_channel < 56000:
+            cutoff = 14000
+        elif per_channel < 72000:
+            cutoff = 16000
+        elif per_channel < 90000:
+            cutoff = 18000
+        for i in range(8):
+            self.group_len[i] = 0
+        self.groups = 1
+        self.group_len[0] = 1
+        short: bool = self.seq == 2
+        if short:
+            reference: float = 0.0
+            for w in range(8):
+                e: float = 1.0
+                for c in range(self.channels):
+                    for i in range(128):
+                        v: float = self.spectrum[c * 1024 + w * 128 + i]
+                        e += v * v
+                if w == 0:
+                    reference = e
+                    continue
+                if e > reference * 3.0 or e * 3.0 < reference:
+                    self.group_len[self.groups] = 1
+                    self.groups += 1
+                    reference = e
+                else:
+                    self.group_len[self.groups - 1] += 1
+        line: int = cutoff * (256 if short else 2048) // self.sample_rate
+        top: int = 14 if short else 49
+        self.max_sfb = 0
+        while self.max_sfb < top:
+            if (self.swb_short[self.max_sfb] if short else self.swb_long[self.max_sfb]) >= line:
+                break
+            self.max_sfb += 1
+        self.bands = self.groups * self.max_sfb
+
+    # Reorder into bitstream band order, pick M/S bands and set noise targets.
+    def _collect(self) -> None:
+        short: bool = self.seq == 2
+        at: int = 0
+        window: int = 0
+        band: int = 0
+        for g in range(self.groups):
+            for b in range(self.max_sfb):
+                self.start[band] = at
+                first: int = self.swb_short[b] if short else self.swb_long[b]
+                last: int = self.swb_short[b + 1] if short else self.swb_long[b + 1]
+                for w in range(self.group_len[g]):
+                    for c in range(self.channels):
+                        source: int = c * 1024 + (window + w) * 128
+                        for k in range(last - first):
+                            self.plans[c].x[at + k] = self.spectrum[source + first + k]
+                    at += last - first
+                band += 1
+            window += self.group_len[g]
+        self.start[band] = at
+        for c in range(self.channels):
+            self._thresholds(c)
+        for b in range(self.bands):
+            self.ms[b] = False
+        if self.channels == 2:
+            self._mid_side()
+        for c in range(self.channels):
+            self._prepare(c)
+
+    # Allowed noise per band: compressed, spread band level above a threshold in quiet.
+    def _thresholds(self, c: int) -> None:
+        short: bool = self.seq == 2
+        total: float = 0.0
+        for k in range(self.start[self.bands]):
+            v: float = self.plans[c].x[k]
+            total += v * v
+        lines: int = max(1, self.start[self.bands])
+        mean: float = total / float(lines) + 1.0
+        for b in range(self.bands):
+            energy: float = 0.0
+            for k in range(self.start[b], self.start[b + 1]):
+                v: float = self.plans[c].x[k]
+                energy += v * v
+            self.plans[c].peak[b] = energy / float(self.start[b + 1] - self.start[b])
+        for b in range(self.bands):
+            sfb: int = b % self.max_sfb
+            level: float = self.plans[c].peak[b]
+            if sfb > 0:
+                level = max(level, self.plans[c].peak[b - 1] * 0.1)
+            if sfb + 1 < self.max_sfb:
+                level = max(level, self.plans[c].peak[b + 1] * 0.03)
+            first: int = self.swb_short[sfb] if short else self.swb_long[sfb]
+            last: int = self.swb_short[sfb + 1] if short else self.swb_long[sfb + 1]
+            hz: float = float(first + last) * float(self.sample_rate) / (512.0 if short else 4096.0)
+            khz: float = max(0.05, hz / 1000.0)
+            quiet: float = 3.64 * math.pow(khz, -0.8) - 6.5 * math.exp(-0.6 * (khz - 3.3) * (khz - 3.3)) + 0.001 * khz * khz * khz * khz
+            full: float = 160.0 if short else 1300.0
+            amplitude: float = full * 32767.0 * math.pow(10.0, (min(quiet, 70.0) - 96.0) / 20.0)
+            noise: float = 0.01 * math.pow(level + 1.0, 0.6) * math.pow(mean, 0.4)
+            self.plans[c].noise[b] = max(noise, amplitude * amplitude)
+
+    def _mid_side(self) -> None:
+        for b in range(self.bands):
+            el: float = 1.0
+            er: float = 1.0
+            em: float = 1.0
+            es: float = 1.0
+            for k in range(self.start[b], self.start[b + 1]):
+                l: float = self.plans[0].x[k]
+                r: float = self.plans[1].x[k]
+                m: float = (l + r) * 0.5
+                s: float = (l - r) * 0.5
+                el += l * l
+                er += r * r
+                em += m * m
+                es += s * s
+            if em * es * 4.0 < el * er:
+                self.ms[b] = True
+                noise: float = min(self.plans[0].noise[b], self.plans[1].noise[b]) * 0.5
+                self.plans[0].noise[b] = noise
+                self.plans[1].noise[b] = noise
+                for k in range(self.start[b], self.start[b + 1]):
+                    l: float = self.plans[0].x[k]
+                    r: float = self.plans[1].x[k]
+                    self.plans[0].x[k] = (l + r) * 0.5
+                    self.plans[1].x[k] = (l - r) * 0.5
+
+    def _prepare(self, c: int) -> None:
+        for b in range(self.bands):
+            roots: float = 0.000001
+            peak: float = 0.0
+            for k in range(self.start[b], self.start[b + 1]):
+                a: float = abs(self.plans[c].x[k])
+                root: float = math.sqrt(a)
+                roots += root
+                y: float = math.sqrt(a * root)
+                self.plans[c].x34[k] = y
+                peak = max(peak, y)
+            width: float = float(self.start[b + 1] - self.start[b])
+            step: float = math.pow(self.plans[c].noise[b] * width / (0.148148 * roots), 2.0 / 3.0)
+            self.plans[c].base[b] = int(math.floor(100.5 + 4.0 * math.log(step + 0.000001) / math.log(2.0)))
+            self.plans[c].peak[b] = peak
+            least: int = 0
+            if peak > 8191.0:
+                least = int(math.floor(101.0 + 5.3333333 * math.log(peak / 8191.0) / math.log(2.0)))
+            self.plans[c].floor[b] = max(0, min(255, least))
+
+    # Quantize one band at its scalefactor; returns whether anything is non-zero.
+    def _quantize(self, c: int, b: int, sf: int) -> bool:
+        gain: float = self.gains[sf]
+        nonzero: bool = False
+        for k in range(self.start[b], self.start[b + 1]):
+            q: int = int(self.plans[c].x34[k] * gain + 0.4054)
+            if q > 8191:
+                q = 8191
+            if q != 0:
+                nonzero = True
+                if self.plans[c].x[k] < 0.0:
+                    q = -q
+            self.plans[c].quant[k] = q
+        return nonzero
+
+    # Quantize every channel at a common offset and return the frame size in bits.
+    def _trial(self, offset: int) -> int:
+        bits: int = 40
+        if self.channels == 2:
+            bits += self.bands
+        for c in range(self.channels):
+            last: int = -1
+            for b in range(self.bands):
+                sf: int = max(self.plans[c].floor[b], min(255, self.plans[c].base[b] + offset))
+                nonzero: bool = self.plans[c].peak[b] * self.gains[sf] >= 0.5946
+                if nonzero and last >= 0:
+                    sf = max(last - 60, min(last + 60, sf))
+                nonzero = self._quantize(c, b, sf)
+                if nonzero:
+                    if last >= 0:
+                        bits += self.lengths[sf - last + 60]
+                    else:
+                        bits += self.lengths[60]
+                    last = sf
+                self.plans[c].sf[b] = sf
+                self.plans[c].coded[b] = nonzero
+            bits += 11 + self._sections(c)
+        return bits
+
+    # Bits for one band with one spectral codebook.
+    def _band_bits(self, c: int, b: int, book: int) -> int:
+        dim: int = book_dim(book)
+        base: int = book_base(book)
+        offset: int = book_offset(book)
+        unsigned: bool = book_unsigned(book)
+        table: int = self.starts[book]
+        bits: int = 0
+        k: int = self.start[b]
+        stop: int = self.start[b + 1]
+        while k < stop:
+            index: int = 0
+            for j in range(dim):
+                v: int = self.plans[c].quant[k + j]
+                if unsigned:
+                    if v < 0:
+                        v = -v
+                    if v != 0:
+                        bits += 1
+                    if book == 11 and v >= 16:
+                        n: int = 4
+                        while (v >> (n + 1)) != 0:
+                            n += 1
+                        bits += 2 * n - 3
+                        v = 16
+                index = index * base + v + offset
+            bits += self.lengths[table + index]
+            k += dim
+        return bits
+
+    # Optimal section data by dynamic programming; fills plan.book.
+    def _sections(self, c: int) -> int:
+        header: int = 7 if self.seq == 2 else 9
+        total: int = 0
+        for g in range(self.groups):
+            origin: int = g * self.max_sfb
+            for b in range(self.max_sfb):
+                band: int = origin + b
+                for book in range(12):
+                    self.cost[b * 12 + book] = 1000000000
+                if not self.plans[c].coded[band]:
+                    self.cost[b * 12] = 0
+                    continue
+                largest: int = 0
+                for k in range(self.start[band], self.start[band + 1]):
+                    largest = max(largest, abs(self.plans[c].quant[k]))
+                tried: int = 0
+                for book in range(1, 12):
+                    if book_lav(book) >= largest and (tried < 4 or book == 11):
+                        self.cost[b * 12 + book] = self._band_bits(c, band, book)
+                        tried += 1
+            best: int = 0
+            for b in range(self.max_sfb):
+                next_best: int = -1
+                for book in range(12):
+                    slot: int = b * 12 + book
+                    value: int = header
+                    from_book: int = -1
+                    if b > 0:
+                        value = self.total[(b - 1) * 12 + best] + header
+                        from_book = best
+                        stay: int = self.total[slot - 12]
+                        if stay <= value:
+                            value = stay
+                            from_book = book
+                    self.total[slot] = min(1000000000, value + self.cost[slot])
+                    self.link[slot] = from_book
+                    if next_best < 0 or self.total[slot] < self.total[b * 12 + next_best]:
+                        next_best = book
+                best = next_best
+            if self.max_sfb > 0:
+                total += self.total[(self.max_sfb - 1) * 12 + best]
+                book: int = best
+                b: int = self.max_sfb - 1
+                while b >= 0:
+                    self.plans[c].book[origin + b] = book
+                    book = self.link[b * 12 + book]
+                    b -= 1
+        return total
+
+    def _info(self, w: BitWriter) -> None:
+        w.put(0, 1)
+        w.put(self.seq, 2)
+        w.put(0, 1)
+        if self.seq == 2:
+            w.put(self.max_sfb, 4)
+            for g in range(self.groups):
+                for i in range(self.group_len[g]):
+                    if g == 0 and i == 0:
+                        continue
+                    w.put(0 if i == 0 else 1, 1)
+        else:
+            w.put(self.max_sfb, 6)
+            w.put(0, 1)
+
+    def _write(self) -> list[int]:
+        w: BitWriter = BitWriter()
+        if self.channels == 2:
+            w.put(1, 3)
+            w.put(0, 4)
+            w.put(1, 1)
+            self._info(w)
+            count: int = 0
+            for b in range(self.bands):
+                if self.ms[b]:
+                    count += 1
+            mask: int = 1
+            if count == 0:
+                mask = 0
+            elif count == self.bands:
+                mask = 2
+            w.put(mask, 2)
+            if mask == 1:
+                for b in range(self.bands):
+                    w.put(1 if self.ms[b] else 0, 1)
+            self._stream(w, 0, False)
+            self._stream(w, 1, False)
+        else:
+            w.put(0, 3)
+            w.put(0, 4)
+            self._stream(w, 0, True)
+        w.put(7, 3)
+        w.align()
+        out: list[int] = []
+        for i in range(len(w.data)):
+            out.append(w.data[i])
+        return out
+
+    def _stream(self, w: BitWriter, c: int, info: bool) -> None:
+        gain: int = 100
+        for b in range(self.bands):
+            if self.plans[c].coded[b]:
+                gain = self.plans[c].sf[b]
+                break
+        w.put(gain, 8)
+        if info:
+            self._info(w)
+        width: int = 3 if self.seq == 2 else 5
+        escape: int = (1 << width) - 1
+        for g in range(self.groups):
+            b: int = 0
+            while b < self.max_sfb:
+                book: int = self.plans[c].book[g * self.max_sfb + b]
+                length: int = 1
+                while b + length < self.max_sfb and self.plans[c].book[g * self.max_sfb + b + length] == book:
+                    length += 1
+                w.put(book, 4)
+                rest: int = length
+                while rest >= escape:
+                    w.put(escape, width)
+                    rest -= escape
+                w.put(rest, width)
+                b += length
+        last: int = gain
+        for b in range(self.bands):
+            if self.plans[c].coded[b]:
+                symbol: int = self.plans[c].sf[b] - last + 60
+                w.put(self.codes[symbol], self.lengths[symbol])
+                last = self.plans[c].sf[b]
+        # no pulse data, TNS or gain control
+        w.put(0, 3)
+        for b in range(self.bands):
+            if self.plans[c].coded[b]:
+                self._spectral(w, c, b, self.plans[c].book[b])
+
+    def _spectral(self, w: BitWriter, c: int, b: int, book: int) -> None:
+        dim: int = book_dim(book)
+        base: int = book_base(book)
+        offset: int = book_offset(book)
+        unsigned: bool = book_unsigned(book)
+        table: int = self.starts[book]
+        k: int = self.start[b]
+        while k < self.start[b + 1]:
+            index: int = 0
+            for j in range(dim):
+                v: int = self.plans[c].quant[k + j]
+                if unsigned:
+                    v = abs(v)
+                    if book == 11 and v > 16:
+                        v = 16
+                index = index * base + v + offset
+            w.put(self.codes[table + index], self.lengths[table + index])
+            if unsigned:
+                for j in range(dim):
+                    v: int = self.plans[c].quant[k + j]
+                    if v != 0:
+                        w.put(1 if v < 0 else 0, 1)
+            if book == 11:
+                for j in range(2):
+                    v: int = abs(self.plans[c].quant[k + j])
+                    if v >= 16:
+                        n: int = 4
+                        while (v >> (n + 1)) != 0:
+                            n += 1
+                        w.put((1 << (n - 4)) - 1, n - 4)
+                        w.put(0, 1)
+                        w.put(v - (1 << n), n)
+            k += dim

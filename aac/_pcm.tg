@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# float32 little-endian byte conversion (native builds only: uses mem).
+import mem
+
+
+def pcm_from_f32le(data: list[int]) -> list[float]:
+    out: list[float] = []
+    out.resize(len(data) // 4)
+    cell: int = mem.alloc(4)
+    for i in range(len(out)):
+        for j in range(4):
+            mem.write_u8(cell + j, data[i * 4 + j])
+        out[i] = mem.read_f32(cell)
+    mem.free(cell)
+    return out
+
+
+def pcm_to_f32le(pcm: list[float]) -> list[int]:
+    out: list[int] = []
+    out.resize(len(pcm) * 4)
+    cell: int = mem.alloc(4)
+    for i in range(len(pcm)):
+        mem.write_f32(cell, pcm[i])
+        for j in range(4):
+            out[i * 4 + j] = mem.read_u8(cell + j)
+    mem.free(cell)
+    return out

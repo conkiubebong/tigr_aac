@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: MIT
+# DCT-IV (through an M/2 point complex FFT) and the ISO 14496-3 analysis/synthesis windows.
+import math
+
+
+class Dct4:
+    m: int
+    pre_cos: list[float]
+    pre_sin: list[float]
+    post_cos: list[float]
+    post_sin: list[float]
+    tw_cos: list[float]
+    tw_sin: list[float]
+    rev: list[int]
+    re: list[float]
+    im: list[float]
+
+    def __init__(self, m: int) -> None:
+        self.m = m
+        self.pre_cos = []
+        self.pre_sin = []
+        self.post_cos = []
+        self.post_sin = []
+        self.tw_cos = []
+        self.tw_sin = []
+        self.rev = []
+        self.re = []
+        self.im = []
+        n: int = m // 2
+        for i in range(n):
+            a: float = math.pi * float(4 * i + 1) / float(4 * m)
+            self.pre_cos.append(math.cos(a))
+            self.pre_sin.append(math.sin(a))
+            b: float = math.pi * float(i) / float(m)
+            self.post_cos.append(math.cos(b))
+            self.post_sin.append(math.sin(b))
+        for i in range(n // 2):
+            c: float = 2.0 * math.pi * float(i) / float(n)
+            self.tw_cos.append(math.cos(c))
+            self.tw_sin.append(math.sin(c))
+        for i in range(n):
+            value: int = i
+            r: int = 0
+            bits: int = 1
+            while bits < n:
+                r = r * 2 + (value & 1)
+                value = value >> 1
+                bits = bits * 2
+            self.rev.append(r)
+        self.re.resize(n)
+        self.im.resize(n)
+
+    # In place on data[at : at + m].
+    def run(self, data: list[float], at: int) -> None:
+        m: int = self.m
+        n: int = m // 2
+        for i in range(n):
+            a: float = data[at + 2 * i]
+            b: float = data[at + m - 1 - 2 * i]
+            j: int = self.rev[i]
+            self.re[j] = a * self.pre_cos[i] + b * self.pre_sin[i]
+            self.im[j] = b * self.pre_cos[i] - a * self.pre_sin[i]
+        half: int = 1
+        while half < n:
+            step: int = n // (half * 2)
+            start: int = 0
+            while start < n:
+                for k in range(half):
+                    wr: float = self.tw_cos[k * step]
+                    wi: float = self.tw_sin[k * step]
+                    p: int = start + k
+                    q: int = p + half
+                    tr: float = self.re[q] * wr + self.im[q] * wi
+                    ti: float = self.im[q] * wr - self.re[q] * wi
+                    self.re[q] = self.re[p] - tr
+                    self.im[q] = self.im[p] - ti
+                    self.re[p] = self.re[p] + tr
+                    self.im[p] = self.im[p] + ti
+                start += half * 2
+            half = half * 2
+        for k in range(n):
+            c: float = self.post_cos[k]
+            s: float = self.post_sin[k]
+            data[at + 2 * k] = self.re[k] * c + self.im[k] * s
+            data[at + m - 1 - 2 * k] = self.re[k] * s - self.im[k] * c
+
+
+# Rising half of a sine window: n entries of a window of length 2n.
+def sine_half(n: int) -> list[float]:
+    out: list[float] = []
+    for i in range(n):
+        out.append(math.sin(math.pi * (float(i) + 0.5) / float(2 * n)))
+    return out
+
+
+def _bessel_i0(x: float) -> float:
+    total: float = 1.0
+    term: float = 1.0
+    k: int = 1
+    while term > total * 0.000000000000001:
+        f: float = x / (2.0 * float(k))
+        term = term * f * f
+        total += term
+        k += 1
+    return total
+
+
+# Rising half of a Kaiser-Bessel derived window.
+def kbd_half(n: int, alpha: float) -> list[float]:
+    cumulative: list[float] = []
+    total: float = 0.0
+    for i in range(n + 1):
+        r: float = (float(i) - float(n) / 2.0) / (float(n) / 2.0)
+        total += _bessel_i0(math.pi * alpha * math.sqrt(max(0.0, 1.0 - r * r)))
+        cumulative.append(total)
+    out: list[float] = []
+    for i in range(n):
+        out.append(math.sqrt(cumulative[i] / total))
+    return out

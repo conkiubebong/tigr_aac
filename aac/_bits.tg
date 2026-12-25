@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT
+# MSB-first bit reader and writer.
+
+
+class BitReader:
+    data: list[int]
+    pos: int
+    end: int
+
+    def __init__(self) -> None:
+        self.data = []
+        self.pos = 0
+        self.end = 0
+
+    def load(self, data: list[int], start: int, stop: int) -> None:
+        self.data.resize(stop - start)
+        for i in range(stop - start):
+            self.data[i] = data[start + i]
+        self.pos = 0
+        self.end = (stop - start) * 8
+
+    def bit(self) -> int:
+        p: int = self.pos
+        if p >= self.end:
+            raise ValueError("truncated AAC data")
+        self.pos = p + 1
+        return (self.data[p >> 3] >> (7 - (p & 7))) & 1
+
+    def read(self, n: int) -> int:
+        p: int = self.pos
+        if p + n > self.end:
+            raise ValueError("truncated AAC data")
+        value: int = 0
+        left: int = n
+        while left > 0:
+            room: int = 8 - (p & 7)
+            take: int = min(room, left)
+            value = (value << take) | ((self.data[p >> 3] >> (room - take)) & ((1 << take) - 1))
+            p += take
+            left -= take
+        self.pos = p
+        return value
+
+    def skip(self, n: int) -> None:
+        if self.pos + n > self.end:
+            raise ValueError("truncated AAC data")
+        self.pos += n
+
+    def align(self) -> None:
+        self.pos = (self.pos + 7) & -8
+
+
+class BitWriter:
+    data: list[int]
+    acc: int
+    used: int
+
+    def __init__(self) -> None:
+        self.data = []
+        self.acc = 0
+        self.used = 0
+
+    def put(self, value: int, n: int) -> None:
+        self.acc = (self.acc << n) | (value & ((1 << n) - 1))
+        self.used += n
+        while self.used >= 8:
+            self.used -= 8
+            self.data.append((self.acc >> self.used) & 255)
+        self.acc = self.acc & ((1 << self.used) - 1)
+
+    def align(self) -> None:
+        if self.used > 0:
+            self.put(0, 8 - self.used)
+
+
+class HuffTree:
+    nodes: list[int]
+
+    def __init__(self) -> None:
+        self.nodes = [0, 0]
+
+    def build(self, lengths: list[int], codes: list[int]) -> None:
+        for symbol in range(len(lengths)):
+            node: int = 0
+            i: int = lengths[symbol] - 1
+            while i > 0:
+                slot: int = node * 2 + ((codes[symbol] >> i) & 1)
+                if self.nodes[slot] == 0:
+                    self.nodes[slot] = len(self.nodes) // 2
+                    self.nodes.append(0)
+                    self.nodes.append(0)
+                node = self.nodes[slot]
+                i -= 1
+            self.nodes[node * 2 + (codes[symbol] & 1)] = -(symbol + 1)
+
+    def decode(self, reader: BitReader) -> int:
+        node: int = 0
+        while True:
+            node = self.nodes[node * 2 + reader.bit()]
+            if node < 0:
+                return -node - 1
+            if node == 0:
+                raise ValueError("invalid AAC Huffman code")
+        return 0
