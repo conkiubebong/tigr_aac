@@ -4,9 +4,27 @@
   "summary": "AAC-LC encoder and decoder for 44.1/48 kHz mono and stereo, ADTS or raw frames with AudioSpecificConfig.",
   "domain": "video-audio",
   "use_when": "Encode float PCM to AAC-LC or decode AAC-LC without a system codec.",
-  "keywords": ["aac", "aac-lc", "adts", "audio", "codec", "mdct"],
+  "keywords": [
+    "aac",
+    "aac-lc",
+    "adts",
+    "audio",
+    "codec",
+    "mdct"
+  ],
   "latest": "v0.1.0",
-  "versions": {},
-  "imports": ["aac"],
-  "verified_targets": ["windows-x64"]
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_aac/releases/download/v0.1.0/tigr_aac-v0.1.0.zip",
+      "sha256": "83e2be12c37f327151b03c39f1c7017a066d7e6a971f7e93985a3a41cd9b0b9d",
+      "date": "2026-12-26",
+      "dependencies": {}
+    }
+  },
+  "imports": [
+    "aac"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
