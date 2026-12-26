@@ -5,10 +5,8 @@ AAC-LC encoder and decoder written in Tigr (ISO/IEC 14496-3), ADTS and raw frame
 
 ## Install
 
-Not published yet: clone this repository and add it to the module path.
-
-```powershell
-daomai build app.tg --path E:\path\to\tigr_aac --release -o app.exe
+```sh
+daomai install tigr_aac
 ```
 
 ## Quick start
